@@ -2,8 +2,6 @@ using System.Net;
 using System.Text.Json;
 
 // Console 驗證，逐項印 PASS/FAIL 與實際值
-// 全部用 stub handler 模擬回應，不真的對外推送任何人的網址
-// key 用 placeholder，host 用 example.com
 
 var pass = 0;
 var fail = 0;
@@ -81,7 +79,6 @@ var badKey = BlockedBy(() => IndexNowClient.BuildBatchPayload(Host, "bad_key!",
 Check("key 不合法先擋下", badKey.Contains("key 格式不合法"), badKey);
 
 // 5. stub 模擬官方回應碼，判讀與下一步
-// 這裡的 handler 只回假回應，不會真的連到 api.indexnow.org
 async Task<(IndexNowResult Result, StubHandler Stub)> SubmitWithStub(HttpStatusCode status)
 {
     var stub = new StubHandler(status);
@@ -93,7 +90,7 @@ async Task<(IndexNowResult Result, StubHandler Stub)> SubmitWithStub(HttpStatusC
 
 foreach (var (status, keyword) in new[]
 {
-    (HttpStatusCode.OK, "不等於收錄"),
+    (HttpStatusCode.OK, "不用重送"),
     (HttpStatusCode.Accepted, "key 驗證還在等"),
     (HttpStatusCode.BadRequest, "格式錯誤"),
     (HttpStatusCode.Forbidden, "key 檔找不到"),

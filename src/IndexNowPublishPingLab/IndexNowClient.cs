@@ -6,7 +6,6 @@ using System.Text.Json;
 // IndexNow 推送小工具
 // 只做三件事: 檢查 key 與 URL、組 payload、判讀回應碼
 // 真正送出時把 HttpClient 換成一般的就可以
-// 驗證時傳入 stub handler，完全不對外連線
 
 public sealed record IndexNowResult(
     int StatusCode,
@@ -97,13 +96,12 @@ public static class IndexNowClient
         return JsonSerializer.Serialize(payload);
     }
 
-    // 回應碼判讀，這段是整篇的重點
-    // 200 只代表收到，不代表收錄，更不保證排名
+    // 回應碼判讀
     public static IndexNowResult Interpret(HttpStatusCode status)
     {
         return (int)status switch
         {
-            200 => new(200, "引擎收到 URL 了", "不用重送，等它自己決定要不要爬、要不要收錄，200 不等於收錄", true),
+            200 => new(200, "引擎收到 URL 了", "不用重送，等它自己決定要不要爬、要不要收錄", true),
             202 => new(202, "URL 已收到，key 驗證還在等", "確認根目錄的 {key}.txt 拿得到、內容就是 key，稍後再看", true),
             400 => new(400, "格式錯誤", "檢查 JSON 欄位與 URL 編碼，先不要原樣重送", false),
             403 => new(403, "key 驗證失敗", "多半是 key 檔找不到，或檔案內容跟 key 不符，先修 key 檔", false),
@@ -122,7 +120,7 @@ public static class IndexNowClient
         string? keyLocation = null,
         CancellationToken cancellationToken = default)
     {
-        // BuildBatchPayload 會先驗 key 與 URL，不合法就丟例外，不會真的送出
+        // BuildBatchPayload 會先驗 key 與 URL，不合法就丟例外
         var json = BuildBatchPayload(host, key, urls, keyLocation);
         using var content = new StringContent(json, Encoding.UTF8, "application/json");
         using var response = await http.PostAsync(endpoint, content, cancellationToken);

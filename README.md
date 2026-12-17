@@ -15,38 +15,21 @@ English version: [README.en.md](README.en.md)
 所以這次做一個最小實驗
 用 C# 組 IndexNow 的推送請求，把注定失敗的組合先在送出前擋下
 再用本機 stub 模擬 200 / 202 / 403 / 422 / 429，逐項判讀下一步該做什麼
-全程不真的對外推送任何人的網址，key 用 placeholder，host 用 example.com
+這次沒有真的對外送出，key 用 placeholder，host 用 example.com
 
-## 1. 先講清楚邊界
+IndexNow 是公開協定，免費，不用註冊帳號買額度
+官方列出的支援引擎是 Microsoft Bing、Naver、Seznam.cz、Yandex、Yep
+Google 不在名單裡，那邊還是靠 Sitemap 跟 Search Console，兩條路分開
+Exa、Perplexity 這類 Agent 搜尋引擎也沒有公開的 URL 提交入口，只能靠連結跟 robots.txt 放行讓爬蟲自己找
+還有只送真的有變更的 URL，新增、更新、刪除才送
+每次發布把全站重送一遍會拿到 429，還可能被當成 spam
 
-IndexNow 是公開協定，費用: 免費，協定本身不收費，也不用註冊帳號買額度（2026-12-18 查官方文件）
-官方首頁列出的支援引擎是 Microsoft Bing、Naver、Seznam.cz、Yandex、Yep（2026-12-18 查證）
-Google 不在這個名單裡，推送給 IndexNow 不會通知到 Google
-Google 那邊還是要靠 Sitemap 跟 Search Console，兩條路分開處理
-Exa、Perplexity 這類 Agent 搜尋引擎也沒有公開的 URL 提交入口
-那種只能靠站內連結、外部連結，還有 robots.txt 放行，讓爬蟲自己找得到
-
-還有一個使用邊界
-只送真的有變更的 URL，新增、更新、刪除才送
-不要每次發布就把全站重送一遍，送太頻繁會拿到 429，還可能被當成 spam
-
-## 2. 案例設計
-
-| 項目 | 內容 |
-|---|---|
-| 單一 URL | GET，url 參數要 URL-encode，附 key |
-| 批次 URL | POST JSON，欄位 host、key、urlList，一次上限 10,000 個 |
-| key 規則 | 長度 8 到 128，只允許 a-z、A-Z、0-9、連字號 |
-| key 檔 | 放在網站根目錄，檔名 `{key}.txt`，內容就是 key 本身 |
-| keyLocation | key 檔不在根目錄時才需要帶，選填 |
-| 送出前檢查 | key 不合法、host 不符、空清單、超過 10,000 個，先擋下不送 |
-| 回應判讀 | stub 模擬 200 / 202 / 400 / 403 / 422 / 429，給判讀與下一步 |
-| 環境 | Ubuntu 24.04 x64，.NET SDK 11.0.101，TargetFramework net11.0，無額外 NuGet |
-
-key 本來就是公開驗證用的，不是登入密碼
-但範例還是用 placeholder，不放任何真站的 key，自己的 key 自己產生就好
-
-## 3. 程式碼
+協定本身很簡單
+單一 URL 用 GET，url 參數要 URL-encode，附 key
+批次用 POST JSON，欄位 host、key、urlList，一次上限 10,000 個，keyLocation 選填
+key 長度 8 到 128，只允許英數字跟連字號，key 檔放網站根目錄，檔名 `{key}.txt`，內容就是 key 本身
+key 本來就是公開驗證用的，不是登入密碼，自己的 key 自己產生就好
+環境: Ubuntu 24.04 x64，.NET SDK 11.0.101，net11.0，無額外 NuGet
 
 核心就一個檔案 `src/IndexNowPublishPingLab/IndexNowClient.cs`，完整貼上
 
@@ -59,7 +42,6 @@ using System.Text.Json;
 // IndexNow 推送小工具
 // 只做三件事: 檢查 key 與 URL、組 payload、判讀回應碼
 // 真正送出時把 HttpClient 換成一般的就可以
-// 驗證時傳入 stub handler，完全不對外連線
 
 public sealed record IndexNowResult(
     int StatusCode,
@@ -150,13 +132,12 @@ public static class IndexNowClient
         return JsonSerializer.Serialize(payload);
     }
 
-    // 回應碼判讀，這段是整篇的重點
-    // 200 只代表收到，不代表收錄，更不保證排名
+    // 回應碼判讀
     public static IndexNowResult Interpret(HttpStatusCode status)
     {
         return (int)status switch
         {
-            200 => new(200, "引擎收到 URL 了", "不用重送，等它自己決定要不要爬、要不要收錄，200 不等於收錄", true),
+            200 => new(200, "引擎收到 URL 了", "不用重送，等它自己決定要不要爬、要不要收錄", true),
             202 => new(202, "URL 已收到，key 驗證還在等", "確認根目錄的 {key}.txt 拿得到、內容就是 key，稍後再看", true),
             400 => new(400, "格式錯誤", "檢查 JSON 欄位與 URL 編碼，先不要原樣重送", false),
             403 => new(403, "key 驗證失敗", "多半是 key 檔找不到，或檔案內容跟 key 不符，先修 key 檔", false),
@@ -175,7 +156,7 @@ public static class IndexNowClient
         string? keyLocation = null,
         CancellationToken cancellationToken = default)
     {
-        // BuildBatchPayload 會先驗 key 與 URL，不合法就丟例外，不會真的送出
+        // BuildBatchPayload 會先驗 key 與 URL，不合法就丟例外
         var json = BuildBatchPayload(host, key, urls, keyLocation);
         using var content = new StringContent(json, Encoding.UTF8, "application/json");
         using var response = await http.PostAsync(endpoint, content, cancellationToken);
@@ -191,8 +172,6 @@ using System.Net;
 using System.Text.Json;
 
 // Console 驗證，逐項印 PASS/FAIL 與實際值
-// 全部用 stub handler 模擬回應，不真的對外推送任何人的網址
-// key 用 placeholder，host 用 example.com
 
 var pass = 0;
 var fail = 0;
@@ -270,7 +249,6 @@ var badKey = BlockedBy(() => IndexNowClient.BuildBatchPayload(Host, "bad_key!",
 Check("key 不合法先擋下", badKey.Contains("key 格式不合法"), badKey);
 
 // 5. stub 模擬官方回應碼，判讀與下一步
-// 這裡的 handler 只回假回應，不會真的連到 api.indexnow.org
 async Task<(IndexNowResult Result, StubHandler Stub)> SubmitWithStub(HttpStatusCode status)
 {
     var stub = new StubHandler(status);
@@ -282,7 +260,7 @@ async Task<(IndexNowResult Result, StubHandler Stub)> SubmitWithStub(HttpStatusC
 
 foreach (var (status, keyword) in new[]
 {
-    (HttpStatusCode.OK, "不等於收錄"),
+    (HttpStatusCode.OK, "不用重送"),
     (HttpStatusCode.Accepted, "key 驗證還在等"),
     (HttpStatusCode.BadRequest, "格式錯誤"),
     (HttpStatusCode.Forbidden, "key 檔找不到"),
@@ -348,38 +326,11 @@ sealed class StubHandler(HttpStatusCode status) : HttpMessageHandler
 }
 ```
 
-## 4. 驗證案例清單
-
-| # | 案例 | 測什麼 |
-|---|---|---|
-| 1 | 產生的 key 合法 | 產生 32 字元 key，長度與字元集都符合官方規則 |
-| 2 | placeholder key 合法 | 範例用的 placeholder 本身也要合規 |
-| 3 | 太短的 key 被擋 | 6 字元 key 不合法 |
-| 4 | 含底線的 key 被擋 | 底線不在允許字元集裡 |
-| 5 | key 檔名 | 檔名是 `{key}.txt` |
-| 6 | 單一 URL 有編碼 | 空白、問號、& 都被 URL-encode |
-| 7 | 批次 payload 欄位正確 | host、key、urlList 正確，重複 URL 去重成 2 個 |
-| 8 | keyLocation 有帶上 | 有給 keyLocation 時 payload 要帶這個欄位 |
-| 9 | host 不符先擋下 | URL 是別站的，送出前就擋，對應官方 422 成因 |
-| 10 | 空清單先擋下 | urlList 不能是空的 |
-| 11 | 超過 10000 個先擋下 | 10,001 個 URL 超過官方上限 |
-| 12 | key 不合法先擋下 | payload 組裝階段就丟例外 |
-| 13 | stub 200 判讀 | 收到不等於收錄，不要重送 |
-| 14 | stub 202 判讀 | URL 已收到，key 驗證還在等 |
-| 15 | stub 400 判讀 | 格式錯誤，先修格式 |
-| 16 | stub 403 判讀 | key 檔找不到或內容不符 |
-| 17 | stub 422 判讀 | URL 不屬於這個 host，或 key 不合規格 |
-| 18 | stub 429 判讀 | 送太頻繁，退避並只送有變更的 URL |
-| 19 | stub 收到的請求正確 | POST、JSON content-type、body 欄位正確 |
-| 20 | host 不符不送出 | 被擋下時 stub 收到 0 次請求 |
-
-## 5. 實測結果
-
-build 結果: 0 Warning、0 Error
-Console 驗證實際輸出整段貼上，產生的 key 每跑一次都不同，這裡只印前 8 碼
+build: 0 Warning、0 Error
+實際輸出整段貼上，產生的 key 每跑一次都不同，只印前 8 碼
 
 ```text
-PASS  產生的 key 合法: len=32, key=5962ffaf...(只印前 8 碼)
+PASS  產生的 key 合法: len=32, key=d8c86e24...(只印前 8 碼)
 PASS  placeholder key 合法: replace-with-your-own-key-1234
 PASS  太短的 key 被擋: abc123 len=6
 PASS  含底線的 key 被擋: bad_key_123456
@@ -391,7 +342,7 @@ PASS  host 不符先擋下: URL 的 host 是 other.example.net，跟宣告的 ho
 PASS  空清單先擋下: urlList 不能是空的 (Parameter 'urls')
 PASS  超過 10000 個先擋下: 一次最多 10000 個 URL，這次有 10001 個 (Parameter 'urls')
 PASS  key 不合法先擋下: key 格式不合法，長度要 8 到 128，只允許英數字與連字號 (Parameter 'key')
-PASS  stub 200 判讀: 200 -> 引擎收到 URL 了 / 不用重送，等它自己決定要不要爬、要不要收錄，200 不等於收錄
+PASS  stub 200 判讀: 200 -> 引擎收到 URL 了 / 不用重送，等它自己決定要不要爬、要不要收錄
 PASS  stub 202 判讀: 202 -> URL 已收到，key 驗證還在等 / 確認根目錄的 {key}.txt 拿得到、內容就是 key，稍後再看
 PASS  stub 400 判讀: 400 -> 格式錯誤 / 檢查 JSON 欄位與 URL 編碼，先不要原樣重送
 PASS  stub 403 判讀: 403 -> key 驗證失敗 / 多半是 key 檔找不到，或檔案內容跟 key 不符，先修 key 檔
@@ -405,30 +356,19 @@ PASS  host 不符不送出: blocked=True, stub 收到 0 次請求
 ```
 
 20 項全過
-其中我自己最在意的是第 9 跟第 20 項
-host 打錯這種事，硬送出去就是一個 422，還要回頭查半天
+我自己最在意 host 不符那兩項
+host 打錯硬送出去就是一個 422，還要回頭查半天
 在自己程式裡先擋下，錯誤訊息直接寫明哪個 URL 跟 host 不符，省事很多
 
-## 6. 限制
+沒測到的部分也講清楚
+真站的 key 檔驗證、引擎實際爬取速度，這篇都沒有測
+keyLocation 放子目錄時能送的 URL 範圍會被 key 檔位置限制，這裡只驗證欄位有帶上，沒做範圍檢查
+正式接上發布流程前，先拿自己站的一個新 URL 試送，確認 key 檔拿得到
 
-這次全部是 stub 模擬，沒有真的打官方 endpoint
-所以 payload 格式跟判讀邏輯有驗證到，但真站的 key 檔驗證、引擎實際爬取速度，這篇沒有測
-200 之後到底多久被爬、會不會收錄，官方沒有保證，我也不猜
-keyLocation 放在子目錄時，能送的 URL 範圍會被 key 檔位置限制，這篇只驗證欄位有帶上，沒做範圍檢查
-正式上線前，建議先用自己站的一個新 URL 試送，確認 key 檔拿得到，再接上發布流程
+IndexNow 值得接，理由很單純: 協定簡單，發布當下就能通知
+但它就是通知，不是收錄保證，心態放對就好
 
-## 7. 一些我的想法
-
-IndexNow 值得接，理由很單純: 免費、協定簡單、發布當下就能通知
-但心態要放對，它是通知，不是收錄保證
-把 200 當成已收錄來回報，是我這次查文件前差點犯的錯，筆記一下
-下一步想測的是接上真站發布流程後，從推送到 Bing 實際來爬的時間差
-那個要拿自己的站測，數字才算數
-
-## Reference
-
-- IndexNow 官方文件（2026-12-18 查證）: https://www.indexnow.org/en_gb/documentation
-- IndexNow 官方首頁，支援引擎名單（2026-12-18 查證）: https://www.indexnow.org/
-- 費用: 免費，IndexNow 協定本身不收費（2026-12-18 查官方文件）
+Reference
+- IndexNow 官方文件與支援引擎名單（2026-12-18 查證）: https://www.indexnow.org/en_gb/documentation 、https://www.indexnow.org/
 
 MIT License
