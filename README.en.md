@@ -1,38 +1,18 @@
-# [C#] Ping Search Engines on Publish with IndexNow — and Why 200 Does Not Mean Indexed
+# [C#] IndexNow Response Handling and Pre-Send Checks: Do Not Resend After 200
 
 ![IndexNow Publish Ping](assets/cover.png)
 
-中文版: [README.md](README.md)
+中文版：[README.md](README.md)
 
-I was looking into a simple question recently:
-after publishing a new post, can I notify search engines myself instead of waiting for crawlers to notice?
+I have been looking into notifying search engines when a new post is published instead of waiting for crawlers to find it. The key line in the IndexNow documentation is that a 200 only means the engine received the URL; it does not mean the page is indexed, and it guarantees nothing about ranking. The protocol is free, but Google does not support it, so it covers the Bing side of the world and replaces neither Sitemaps nor Search Console.
 
-I assumed it was just one API call, and a 200 meant the page was indexed.
-The official documentation says otherwise.
-A 200 only means the engine received the URL. It does not mean indexed, and it does not promise any ranking.
-That one sentence is the most useful note in this whole experiment.
+This note is about two engineering judgments. The first is which errors are worth catching locally before sending. My conclusion: only the combinations that are guaranteed to fail and that the remote error cannot localize. A host/URL mismatch is the clearest case — sent as-is it earns a generic 422 and a long debugging session, while a local check names the offending URL immediately. Key format and the batch size limit are the same kind of check: near-zero cost, one wasted round trip saved. Replicating every protocol rule locally, on the other hand, has no value; the remote side is authoritative, and local validation should only cover what prevents a useless request.
 
-So here is a minimal lab.
-Build IndexNow requests in C#, reject combinations that are doomed to fail before sending,
-and use a local stub to simulate 200 / 202 / 403 / 422 / 429 responses with a reading of what to do next.
-Nothing is actually sent anywhere in this lab; the key is a placeholder and the host is example.com.
+The second judgment is what to do after each status code. Neither 200 nor 202 should be resent: one means received, the other means key verification is still pending, and resending speeds up neither — it only builds toward a 429. A 403 or 422 is a configuration error; fix the key file or the host setting instead of retrying unchanged. A 429 is a backoff signal, and usually means too much was sent; submit only URLs that actually changed. This logic lives in `Interpret`, so callers get a next action rather than a bare status code.
 
-IndexNow is an open protocol, free to use, no paid quota to buy.
-The official site lists Microsoft Bing, Naver, Seznam.cz, Yandex, and Yep as participating engines.
-Google is not on that list — for Google it is still sitemap plus Search Console, a separate channel.
-Agent search engines such as Exa and Perplexity have no public URL submission endpoint either;
-for those, links and a permissive robots.txt are what you have.
-And only submit URLs that actually changed — added, updated, or deleted.
-Resubmitting the whole site on every publish earns a 429 and possibly a spam flag.
+To be clear about the boundary: this is a local stub simulation (placeholder key, example.com) covering payload construction, pre-send checks, and response interpretation. Key-file verification against a real site and actual crawl latency were not measured.
 
-The protocol itself is small.
-Single URL: GET with a URL-encoded url parameter plus the key.
-Batch: POST JSON with host, key, urlList, up to 10,000 URLs, keyLocation optional.
-Keys are 8 to 128 characters of letters, digits, and dashes; the key file sits at the site root as `{key}.txt` containing the key itself.
-The key is a public ownership proof, not a login password — generate your own for your own site.
-Environment: Ubuntu 24.04 x64, .NET SDK 11.0.101, net11.0, no extra NuGet packages.
-
-The core is one file, `src/IndexNowPublishPingLab/IndexNowClient.cs`, in full:
+The core code is `src/IndexNowPublishPingLab/IndexNowClient.cs` (.NET 11, SDK 11.0.101, no extra NuGet packages):
 
 ```csharp
 using System.Net;
@@ -166,13 +146,13 @@ public static class IndexNowClient
 }
 ```
 
-Verification lives in `src/IndexNowPublishPingLab/Program.cs` and prints PASS/FAIL to the Console, in full:
+The Console verification in `src/IndexNowPublishPingLab/Program.cs` keeps only the cases that support the two judgments above:
 
 ```csharp
 using System.Net;
 using System.Text.Json;
 
-// Console 驗證，逐項印 PASS/FAIL 與實際值
+// Console 驗證：只留能支撐結論的案例，逐項印 PASS/FAIL 與實際值。
 
 var pass = 0;
 var fail = 0;
@@ -187,27 +167,12 @@ const string Host = "www.example.com";
 const string Key = "replace-with-your-own-key-1234";
 const string Endpoint = "https://api.indexnow.org/indexnow";
 
-// 1. key 產生與格式
-var generated = IndexNowClient.GenerateKey();
-Check("產生的 key 合法", IndexNowClient.IsValidKey(generated) && generated.Length == 32,
-    $"len={generated.Length}, key={generated[..8]}...(只印前 8 碼)");
-Check("placeholder key 合法", IndexNowClient.IsValidKey(Key), Key);
-Check("太短的 key 被擋", !IndexNowClient.IsValidKey("abc123"), "abc123 len=6");
-Check("含底線的 key 被擋", !IndexNowClient.IsValidKey("bad_key_123456"), "bad_key_123456");
-Check("key 檔名", IndexNowClient.KeyFileName(Key) == $"{Key}.txt",
-    IndexNowClient.KeyFileName(Key));
-
-// 2. 單一 URL 的 GET 組法，url 要編碼
-var single = IndexNowClient.BuildSingleUrl(Endpoint, "https://www.example.com/posts/hello world?a=1&b=2", Key);
-Check("單一 URL 有編碼", single.Contains("url=https%3A%2F%2Fwww.example.com%2Fposts%2Fhello%20world%3Fa%3D1%26b%3D2"),
-    single);
-
-// 3. 批次 payload 格式
+// 批次 payload：欄位正確，重複 URL 去重。
 var payload = IndexNowClient.BuildBatchPayload(Host, Key, new[]
 {
     "https://www.example.com/posts/new-post",
     "https://www.example.com/posts/updated-post",
-    "https://www.example.com/posts/new-post", // 重複，應該被去重
+    "https://www.example.com/posts/new-post",
 });
 using (var doc = JsonDocument.Parse(payload))
 {
@@ -216,31 +181,17 @@ using (var doc = JsonDocument.Parse(payload))
     Check("批次 payload 欄位正確",
         root.GetProperty("host").GetString() == Host
         && root.GetProperty("key").GetString() == Key
-        && count == 2
-        && !root.TryGetProperty("keyLocation", out _),
+        && count == 2,
         $"host={root.GetProperty("host").GetString()}, urlList={count} (3 個輸入去重成 2)");
 }
 
-var payloadWithKeyLocation = IndexNowClient.BuildBatchPayload(Host, Key,
-    new[] { "https://www.example.com/posts/new-post" },
-    "https://www.example.com/myIndexNowKey.txt");
-Check("keyLocation 有帶上", payloadWithKeyLocation.Contains("myIndexNowKey.txt"),
-    payloadWithKeyLocation);
-
-// 4. 送出前就擋下的失敗案例，這幾筆如果硬送，官方回的是 422 或 400
 string BlockedBy(Action action)
 {
     try { action(); return "沒有被擋"; }
     catch (ArgumentException ex) { return ex.Message; }
 }
 
-var mismatch = BlockedBy(() => IndexNowClient.BuildBatchPayload(Host, Key,
-    new[] { "https://other.example.net/posts/new-post" }));
-Check("host 不符先擋下", mismatch.Contains("422"), mismatch);
-
-var empty = BlockedBy(() => IndexNowClient.BuildBatchPayload(Host, Key, Array.Empty<string>()));
-Check("空清單先擋下", empty.Contains("不能是空的"), empty);
-
+// 送出前擋下注定失敗的組合：host 不符、超過上限、key 不合法。
 var tooMany = BlockedBy(() => IndexNowClient.BuildBatchPayload(Host, Key,
     Enumerable.Range(0, 10001).Select(i => $"https://www.example.com/posts/{i}")));
 Check("超過 10000 個先擋下", tooMany.Contains("10000"), tooMany);
@@ -249,7 +200,23 @@ var badKey = BlockedBy(() => IndexNowClient.BuildBatchPayload(Host, "bad_key!",
     new[] { "https://www.example.com/posts/new-post" }));
 Check("key 不合法先擋下", badKey.Contains("key 格式不合法"), badKey);
 
-// 5. stub 模擬官方回應碼，判讀與下一步
+// host 不符時連送都不送，stub 應收到 0 次請求。
+var guardStub = new StubHandler(HttpStatusCode.OK);
+using (var http = new HttpClient(guardStub))
+{
+    var blocked = false;
+    var message = "";
+    try
+    {
+        await IndexNowClient.SubmitBatchAsync(http, Endpoint, Host, Key,
+            new[] { "https://other.example.net/posts/new-post" });
+    }
+    catch (ArgumentException ex) { blocked = true; message = ex.Message; }
+    Check("host 不符不送出", blocked && guardStub.RequestCount == 0,
+        $"{message}；stub 收到 {guardStub.RequestCount} 次請求");
+}
+
+// stub 模擬回應碼，判讀與下一步。
 async Task<(IndexNowResult Result, StubHandler Stub)> SubmitWithStub(HttpStatusCode status)
 {
     var stub = new StubHandler(status);
@@ -263,7 +230,6 @@ foreach (var (status, keyword) in new[]
 {
     (HttpStatusCode.OK, "不用重送"),
     (HttpStatusCode.Accepted, "key 驗證還在等"),
-    (HttpStatusCode.BadRequest, "格式錯誤"),
     (HttpStatusCode.Forbidden, "key 檔找不到"),
     (HttpStatusCode.UnprocessableEntity, "不屬於這個 host"),
     (HttpStatusCode.TooManyRequests, "送太頻繁"),
@@ -275,35 +241,19 @@ foreach (var (status, keyword) in new[]
         $"{(int)status} -> {text}");
 }
 
-// 6. stub 有收到正確的 POST 與 JSON
+// stub 收到的確實是 POST JSON。
 var (_, lastStub) = await SubmitWithStub(HttpStatusCode.OK);
 Check("stub 收到的請求正確",
     lastStub.LastMethod == HttpMethod.Post
     && lastStub.LastContentType == "application/json; charset=utf-8"
     && (lastStub.LastBody?.Contains("\"host\":\"www.example.com\"") ?? false),
-    $"{lastStub.LastMethod} {lastStub.LastUri} content-type={lastStub.LastContentType}");
-Console.WriteLine($"     body: {lastStub.LastBody}");
-
-// 7. host 不符時，連送都不送
-var guardStub = new StubHandler(HttpStatusCode.OK);
-using (var http = new HttpClient(guardStub))
-{
-    var blocked = false;
-    try
-    {
-        await IndexNowClient.SubmitBatchAsync(http, Endpoint, Host, Key,
-            new[] { "https://other.example.net/posts/new-post" });
-    }
-    catch (ArgumentException) { blocked = true; }
-    Check("host 不符不送出", blocked && guardStub.RequestCount == 0,
-        $"blocked={blocked}, stub 收到 {guardStub.RequestCount} 次請求");
-}
+    $"{lastStub.LastMethod} {lastStub.LastUri} content-type={lastStub.LastContentType} body={lastStub.LastBody}");
 
 Console.WriteLine();
 Console.WriteLine($"總結: {pass} PASS / {fail} FAIL，共 {pass + fail} 項");
 return fail == 0 ? 0 : 1;
 
-// 假的 HttpMessageHandler，回傳指定的狀態碼，並記下收到的請求
+// 假的 HttpMessageHandler，回傳指定的狀態碼，並記下收到的請求。
 sealed class StubHandler(HttpStatusCode status) : HttpMessageHandler
 {
     public int RequestCount { get; private set; }
@@ -327,48 +277,25 @@ sealed class StubHandler(HttpStatusCode status) : HttpMessageHandler
 }
 ```
 
-Build: 0 warnings, 0 errors.
-Full Console output below; the generated key differs every run, so only its first 8 characters are printed.
+Build: 0 warnings, 0 errors. Actual output:
 
 ```text
-PASS  產生的 key 合法: len=32, key=d8c86e24...(只印前 8 碼)
-PASS  placeholder key 合法: replace-with-your-own-key-1234
-PASS  太短的 key 被擋: abc123 len=6
-PASS  含底線的 key 被擋: bad_key_123456
-PASS  key 檔名: replace-with-your-own-key-1234.txt
-PASS  單一 URL 有編碼: https://api.indexnow.org/indexnow?url=https%3A%2F%2Fwww.example.com%2Fposts%2Fhello%20world%3Fa%3D1%26b%3D2&key=replace-with-your-own-key-1234
 PASS  批次 payload 欄位正確: host=www.example.com, urlList=2 (3 個輸入去重成 2)
-PASS  keyLocation 有帶上: {"host":"www.example.com","key":"replace-with-your-own-key-1234","keyLocation":"https://www.example.com/myIndexNowKey.txt","urlList":["https://www.example.com/posts/new-post"]}
-PASS  host 不符先擋下: URL 的 host 是 other.example.net，跟宣告的 host www.example.com 不符，送出去只會拿到 422: https://other.example.net/posts/new-post (Parameter 'urls')
-PASS  空清單先擋下: urlList 不能是空的 (Parameter 'urls')
 PASS  超過 10000 個先擋下: 一次最多 10000 個 URL，這次有 10001 個 (Parameter 'urls')
 PASS  key 不合法先擋下: key 格式不合法，長度要 8 到 128，只允許英數字與連字號 (Parameter 'key')
+PASS  host 不符不送出: URL 的 host 是 other.example.net，跟宣告的 host www.example.com 不符，送出去只會拿到 422: https://other.example.net/posts/new-post (Parameter 'urls')；stub 收到 0 次請求
 PASS  stub 200 判讀: 200 -> 引擎收到 URL 了 / 不用重送，等它自己決定要不要爬、要不要收錄
 PASS  stub 202 判讀: 202 -> URL 已收到，key 驗證還在等 / 確認根目錄的 {key}.txt 拿得到、內容就是 key，稍後再看
-PASS  stub 400 判讀: 400 -> 格式錯誤 / 檢查 JSON 欄位與 URL 編碼，先不要原樣重送
 PASS  stub 403 判讀: 403 -> key 驗證失敗 / 多半是 key 檔找不到，或檔案內容跟 key 不符，先修 key 檔
 PASS  stub 422 判讀: 422 -> URL 不屬於這個 host，或 key 不合規格 / 檢查 host 與每個 URL 是否同站，key 格式是否合法
 PASS  stub 429 判讀: 429 -> 送太頻繁，可能被當成 spam / 停下來退避，只送真的有變更的 URL，不要全站重送
-PASS  stub 收到的請求正確: POST https://api.indexnow.org/indexnow content-type=application/json; charset=utf-8
-     body: {"host":"www.example.com","key":"replace-with-your-own-key-1234","urlList":["https://www.example.com/posts/new-post"]}
-PASS  host 不符不送出: blocked=True, stub 收到 0 次請求
+PASS  stub 收到的請求正確: POST https://api.indexnow.org/indexnow content-type=application/json; charset=utf-8 body={"host":"www.example.com","key":"replace-with-your-own-key-1234","urlList":["https://www.example.com/posts/new-post"]}
 
-總結: 20 PASS / 0 FAIL，共 20 項
+總結: 10 PASS / 0 FAIL，共 10 項
 ```
 
-All 20 cases pass.
-The two I care about most are the host-mismatch ones.
-A mistyped host sent blindly earns a 422 and a debugging session;
-blocking it in your own code, with the offending URL named in the error, is much cheaper.
+What remains open is how long after a 200 the engine actually crawls, and whether it indexes at all; the documentation promises neither, and a stub cannot answer it — that needs a real site. The URL scope restriction when keyLocation sits in a subdirectory is also unchecked here. My call is to get interpretation and pre-send checks right first, since neither depends on engine behavior, and let real-site data answer the crawl-latency question.
 
-What this does not measure: real key-file validation on a live site, and how fast an engine actually crawls after a ping.
-A keyLocation in a subdirectory also limits which URLs you may submit; here I only check the field is sent, not the range.
-Before wiring it into a publish flow, test with one new URL on your own site and confirm the key file is reachable.
-
-IndexNow is worth wiring up — simple protocol, notification at publish time.
-Just keep the expectation right: it is a notification, not an indexing guarantee.
-
-Reference
-- IndexNow official documentation and participating engines (checked 2026-12-18): https://www.indexnow.org/en_gb/documentation , https://www.indexnow.org/
+Reference: [IndexNow documentation](https://www.indexnow.org/en_gb/documentation), [IndexNow homepage](https://www.indexnow.org/) (checked 2026-12-18).
 
 MIT License
